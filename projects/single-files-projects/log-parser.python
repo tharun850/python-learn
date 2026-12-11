@@ -1,0 +1,112 @@
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+import json
+import re
+from typing import Iterator
+
+# Example log line format:
+# 2026-12-11T21:14:03Z | POST | /api/v1/rag/query | 503 | 1840ms | tenant=fin_corp
+LOG_PATTERN = re.compile(
+    r"^(?P<timestamp>\S+)\s+\|\s+"
+    r"(?P<method>[A-Z]+)\s+\|\s+"
+    r"(?P<endpoint>\S+)\s+\|\s+"
+    r"(?P<status>\d{3})\s+\|\s+"
+    r"(?P<latency_ms>\d+)ms\s+\|\s+"
+    r"tenant=(?P<tenant>\S+)$"
+)
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    timestamp: str
+    method: str
+    endpoint: str
+    status: int
+    latency_ms: int
+    tenant: str
+
+
+def stream_parsed_logs(file_path: Path) -> Iterator[LogEntry]:
+    """Lazily read and parse log lines one at a time with O(1) memory overhead."""
+    with file_path.open("r", encoding="utf-8") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            cleaned = raw_line.strip()
+            if not cleaned:
+                continue
+
+            match = LOG_PATTERN.match(cleaned)
+            if not match:
+                # In production, route malformed lines to a dead-letter counter
+                continue
+
+            groups = match.groupdict()
+            yield LogEntry(
+                timestamp=groups["timestamp"],
+                method=groups["method"],
+                endpoint=groups["endpoint"],
+                status=int(groups["status"]),
+                latency_ms=int(groups["latency_ms"]),
+                tenant=groups["tenant"],
+            )
+
+
+def analyze_logs(entries: Iterator[LogEntry], slow_threshold_ms: int = 1000) -> dict:
+    """Aggregate error rates, slow endpoints, and tenant impact in a single pass."""
+    total_requests = 0
+    status_counts: Counter[int] = Counter()
+    errors_by_endpoint: Counter[str] = Counter()
+    slow_requests_by_tenant: defaultdict[str, list[dict]] = defaultdict(list)
+    latencies_by_endpoint: defaultdict[str, list[int]] = defaultdict(list)
+
+    for entry in entries:
+        total_requests += 1
+        status_counts[entry.status] += 1
+        latencies_by_endpoint[entry.endpoint].append(entry.latency_ms)
+
+        if entry.status >= 400:
+            route_key = f"{entry.method} {entry.endpoint}"
+            errors_by_endpoint[route_key] += 1
+
+        if entry.latency_ms >= slow_threshold_ms:
+            slow_requests_by_tenant[entry.tenant].append(
+                {
+                    "timestamp": entry.timestamp,
+                    "endpoint": entry.endpoint,
+                    "latency_ms": entry.latency_ms,
+                    "status": entry.status,
+                }
+            )
+
+    avg_latency_per_endpoint = {
+        endpoint: round(sum(values) / len(values), 2)
+        for endpoint, values in latencies_by_endpoint.items()
+    }
+
+    return {
+        "total_requests_processed": total_requests,
+        "status_distribution": dict(sorted(status_counts.items())),
+        "top_failing_endpoints": dict(errors_by_endpoint.most_common(5)),
+        "average_latency_ms": avg_latency_per_endpoint,
+        "slow_requests_by_tenant": dict(slow_requests_by_tenant),
+    }
+
+
+if __name__ == "__main__":
+    sample_log = Path("sample_server.log")
+
+    # Generate a quick sample file to verify the pipeline end-to-end
+    sample_lines = [
+        "2026-12-11T21:14:01Z | POST | /api/v1/rag/query | 200 | 320ms | tenant=fin_corp",
+        "2026-12-11T21:14:03Z | POST | /api/v1/rag/query | 503 | 1840ms | tenant=fin_corp",
+        "2026-12-11T21:14:05Z | GET | /api/v1/documents/status | 200 | 45ms | tenant=health_plus",
+        "2026-12-11T21:14:08Z | POST | /api/v1/agent/execute | 429 | 1210ms | tenant=fin_corp",
+        "2026-12-11T21:14:10Z | POST | /api/v1/rag/query | 500 | 2150ms | tenant=retail_hub",
+        "MALFORMED_LINE_SKIPPED_SAFELY",
+    ]
+    sample_log.write_text("\n".join(sample_lines) + "\n", encoding="utf-8")
+
+    pipeline = stream_parsed_logs(sample_log)
+    report = analyze_logs(pipeline, slow_threshold_ms=1000)
+
+    print(json.dumps(report, indent=2))
